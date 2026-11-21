@@ -34,13 +34,13 @@ export function renderResults(r: RunResult, courseName: string, saved: SaveOutco
   });
   const sections = r.sections.length ? h(
     'ol',
-    { class: 'sections', 'aria-label': '区間ごとの技点' },
+    { class: 'sections', 'aria-label': t('区間ごとの技点') },
     r.sections.map((s, i) =>
-      h('li', { class: `sec sec-${s.state}`, title: `区間${i + 1}` }, h('span', { class: 'sec-n' }, String(i + 1)), h('span', { class: 'sec-p' }, s.state === 'scored' ? fmtInt(s.points) : s.state === 'missed' ? '－' : '・')),
+      h('li', { class: `sec sec-${s.state}`, title: t('区間{n}', { n: i + 1 }) }, h('span', { class: 'sec-n' }, String(i + 1)), h('span', { class: 'sec-p' }, s.state === 'scored' ? fmtInt(s.points) : s.state === 'missed' ? '－' : '・')),
     ),
   ) : null;
   const near = r.nearMiss
-    ? h('div', { class: 'near-miss', 'data-testid': 'near-miss' }, h('h3', {}, `惜しかった区間: ${r.nearMiss.sectionNumber}`), h('p', {}, r.nearMiss.hint))
+    ? h('div', { class: 'near-miss', 'data-testid': 'near-miss' }, h('h3', {}, t('惜しかった区間: {n}', { n: r.nearMiss.sectionNumber })), h('p', {}, t(r.nearMiss.hint)))
     : null;
   const stamp = saved.newStamp ? h('p', { class: 'stamp-new' }, `🐾 ${t('完走スタンプ')} · ${t(DOGS[r.dogId].name)} · ${t(courseName)}`) : null;
   const challenge = saved.newChallenge && challengeLabel ? h('p', { class: 'stamp-new' }, `🐾 ${t('寄り道課題を達成')}${language() === 'ja' ? ' · ' + challengeLabel : ''}`) : null;
