@@ -7,6 +7,10 @@ const sourceCommit = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf
 const buildId = process.env.INUBO_BUILD_ID ?? 'local';
 const officialUrl = process.env.VITE_OFFICIAL_URL?.trim();
 
+function escapeAttribute(value: string): string {
+  return value.replaceAll('&', '&amp;').replaceAll('"', '&quot;').replaceAll('<', '&lt;');
+}
+
 function socialCard(publicUrl: string): Plugin {
   const url = new URL(publicUrl.endsWith('/') ? publicUrl : `${publicUrl}/`).href;
   const image = new URL('social-card.jpg', url).href;
@@ -33,16 +37,19 @@ function socialCard(publicUrl: string): Plugin {
     'twitter:image': image,
     'twitter:image:alt': imageAlt,
   };
+  const tags = [
+    `    <link rel="canonical" href="${escapeAttribute(url)}" />`,
+    ...Object.entries(openGraph).map(([property, content]) =>
+      `    <meta property="${property}" content="${escapeAttribute(content)}" />`),
+    ...Object.entries(twitter).map(([name, content]) =>
+      `    <meta name="${name}" content="${escapeAttribute(content)}" />`),
+  ];
 
   return {
     name: 'social-card',
     apply: 'build',
-    transformIndexHtml() {
-      return [
-        { tag: 'link', attrs: { rel: 'canonical', href: url } },
-        ...Object.entries(openGraph).map(([property, content]) => ({ tag: 'meta', attrs: { property, content } })),
-        ...Object.entries(twitter).map(([name, content]) => ({ tag: 'meta', attrs: { name, content } })),
-      ];
+    transformIndexHtml(html) {
+      return html.replace('</title>', () => `</title>\n${tags.join('\n')}`);
     },
   };
 }
