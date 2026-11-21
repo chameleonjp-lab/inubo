@@ -69,7 +69,7 @@ export function renderResults(r: RunResult, courseName: string, saved: SaveOutco
     h('div', { class: 'result-celebration', 'data-result-stage': celebration.stage, 'data-result-band': celebration.band, 'data-testid': 'result-celebration' },
       h('div', { class: 'result-ornaments', 'aria-hidden': 'true' }, ornaments),
       h('div', { class: 'total-wrap' }, h('div', { class: 'total', 'data-testid': 'total' }, fmtInt(r.total)), h('span', { class: 'total-unit' }, t('点')), paw(saved.newBestScore, '総合の自己最高を更新')),
-      h('h2', { class: 'result-title', 'data-testid': 'result-title' }, language() === 'ja' ? celebration.title : t('称号 {n}', { n: celebration.stage })),
+      h('h2', { class: 'result-title', 'data-testid': 'result-title' }, t(celebration.title)),
     ),
     h(
       'dl',
