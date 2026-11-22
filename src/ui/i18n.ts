@@ -19,13 +19,38 @@ let languageStore: StorageLike | undefined;
 
 export function language(): Language { return current; }
 
+function languageFromLocale(locale: unknown): Language | undefined {
+  if (typeof locale !== 'string') return undefined;
+  const parts = locale.trim().toLowerCase().replaceAll('_', '-').split('-');
+  const base = parts[0];
+  if (base === 'zh') {
+    const extension = parts.findIndex((part, index) => index > 0 && part.length === 1);
+    const core = extension < 0 ? parts : parts.slice(0, extension);
+    const script = core.find(part => part === 'hans' || part === 'hant');
+    if (script) return script === 'hant' ? 'zh-Hant' : 'zh-Hans';
+    return core.some(part => ['tw', 'hk', 'mo'].includes(part)) ? 'zh-Hant' : 'zh-Hans';
+  }
+  if (base === 'pt') return 'pt-BR';
+  return LANGUAGES.find(([id]) => id === base)?.[0];
+}
+
+function browserLanguage(): Language | undefined {
+  const browser = globalThis.navigator;
+  const preferences = [...(Array.isArray(browser?.languages) ? browser.languages : []), browser?.language];
+  for (const locale of preferences) {
+    const id = languageFromLocale(locale);
+    if (id) return id;
+  }
+  return undefined;
+}
+
 export function initLanguage(store: StorageLike): void {
   languageStore = store;
   const param = new URLSearchParams(window.location.search).get('lang');
   let stored: string | null = null;
   try { stored = store.getItem(KEY); } catch { /* 設定を保持できない端末でも遊べる */ }
   const selected = LANGUAGES.find(([id]) => id === param) ?? LANGUAGES.find(([id]) => id === stored);
-  applyLanguage(selected?.[0] ?? 'ja');
+  applyLanguage(selected?.[0] ?? browserLanguage() ?? 'en');
 }
 
 export function setLanguage(next: Language): void {
