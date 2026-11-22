@@ -404,6 +404,25 @@ test('ホームから15言語を選べ、リロードしても遊び方と操作
   await expect(page.getByTestId('run-target-rider')).toHaveText('Skateur seul');
 });
 
+test.describe('端末言語からの初期選択', () => {
+  test.use({ locale: 'fr-CA' });
+
+  test('初回は端末言語、保存後は選択言語、明示URLはその回だけ優先する', async ({ page }) => {
+    await page.goto('/');
+    const select = page.getByTestId('language');
+    await expect(page.locator('html')).toHaveAttribute('lang', 'fr');
+    await expect(select).toHaveValue('fr');
+    await expect(page.getByRole('button', { name: 'Comment jouer' })).toBeVisible();
+    await select.selectOption('de');
+    await page.goto('/?lang=ja');
+    await expect(page.locator('html')).toHaveAttribute('lang', 'ja');
+    await expect(select).toHaveValue('ja');
+    await page.goto('/?lang=invalid');
+    await expect(page.locator('html')).toHaveAttribute('lang', 'de');
+    await expect(select).toHaveValue('de');
+  });
+});
+
 test('公開前（既定）: 名前の欄とランキングへの導線を出さない', async ({ page }) => {
   await page.goto('/');
   await expect(page.locator('[data-testid="name"]')).toHaveCount(0);

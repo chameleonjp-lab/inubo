@@ -428,8 +428,13 @@ export class App {
     this.game = new GameRun(this, identity, view);
     this.setScreen(this.game.el);
     this.game.start();
+  }
+
+  onPlayableRun(identity: RunIdentity): void {
+    if (this.game?.identity !== identity || identity.mode !== 'competition' ||
+        !this.rankingFor(identity.courseId, identity.rulesVersion)) return;
     this.ranking.beginRun(identity);
-    if (this.rankingFor(courseId, rulesVersion)) this.ranking.beginGuestRun(identity);
+    this.ranking.beginGuestRun(identity);
     void this.ranking.flush();
   }
 
@@ -923,6 +928,9 @@ class GameRun {
         this.virtualWallUs += dtMs * 1000 * rate;
       }
       events = this.session.update(this.wallUs());
+    }
+    for (const event of events) {
+      if (event.kind === 'start' && event.runId === this.identity.runId) this.app.onPlayableRun(this.identity);
     }
     const cues = events.map(cueForEvent).filter(Boolean) as Cue[];
     // 左右移動の踏み替えと、強いカーブのすれ音（E04）は、計算の状態の変わり目から出す。

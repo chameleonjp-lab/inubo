@@ -17,6 +17,8 @@ export default defineConfig({
     baseURL: 'http://localhost:4173',
     viewport: { width: 402, height: 700 },
     hasTouch: true,
+    // Existing Japanese copy assertions use a Japanese browser; locale tests override this.
+    locale: 'ja-JP',
     trace: 'off',
     launchOptions: { executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH, args: ['--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader'] },
   },
