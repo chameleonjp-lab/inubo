@@ -13,6 +13,7 @@ export interface StorageLike {
   getItem(key: string): string | null;
   setItem(key: string, value: string): void;
   removeItem(key: string): void;
+  keys?(): string[];
 }
 
 export class MemoryStorage implements StorageLike {
@@ -49,6 +50,9 @@ export function browserStorage(prefix = ''): StorageLike {
         }
       },
       setItem: (key, value) => ls.setItem(prefix + key, value),
+      keys: () => Array.from({length:ls.length}, (_, index) => ls.key(index))
+        .filter((key): key is string => key !== null && key.startsWith(prefix))
+        .map(key => key.slice(prefix.length)),
       removeItem: (key) => {
         try {
           ls.removeItem(prefix + key);

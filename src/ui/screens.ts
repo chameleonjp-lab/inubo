@@ -134,6 +134,7 @@ export class App {
     });
     // iPhone の Safari でページを離れるとき（アプリ切替・タブ切替）も、隠れたときと同じく一時停止する。
     window.addEventListener('pagehide', () => {
+      this.ranking.flushGuestOnClose();
       if (this.lab) this.lab.onVisibility(true);
       else this.game?.onVisibility(true);
     });

@@ -56,10 +56,19 @@ export function createProductionTransport(): Transport | null {
         redirect: 'error',
         referrerPolicy: 'no-referrer',
         signal: controller.signal,
+        keepalive: endpoint === 'start_inubo_guest_play_v1',
       });
-      if (!response.ok) throw networkError();
+      if (!response.ok) {
+        if (endpoint === 'start_inubo_guest_play_v1') {
+          const header = response.headers.get('Retry-After') ?? '';
+          const value = /^\d+$/.test(header) ? Number(header)*1000 : Date.parse(header)-Date.now();
+          if (Number.isFinite(value) && value > 0) throw Object.assign(networkError(), {retryAfterMs:Math.min(3_600_000,value)});
+        }
+        throw networkError();
+      }
       return await response.json() as unknown;
-    } catch {
+    } catch (error) {
+      if (error instanceof Error && 'retryAfterMs' in error) throw error;
       // 送信を受領した扱いにせず、後で同じ記録を再送できるようにする。
       throw networkError();
     } finally {
