@@ -1121,3 +1121,9 @@ ol.sections {
   margin-inline: auto;
 }
 .result-bottom a { align-content: center; text-decoration: none; text-align: center; }
+
+/* Result image fallback: retain explicit save and composer links. */
+.result-image-actions { margin: 1rem 0; border: 1px solid var(--line); border-radius: 12px; padding: 0 .75rem .5rem; }
+.result-image-actions summary { min-height: 44px; padding: 12px 0; color: var(--ink); cursor: pointer; }
+.result-image-actions p { margin: .25rem 0; }
+.result-image-actions a:not([hidden]) { display: inline-flex; align-items: center; min-height: 44px; padding: .5rem; color:#134d63; }

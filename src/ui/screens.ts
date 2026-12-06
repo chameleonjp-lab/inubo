@@ -4,6 +4,7 @@ import { helpParagraphs, initLanguage, LANGUAGES, setLanguage, t as tx, language
 import { showTrickLanding, TrickNameFlow } from './trick-landing';
 import { h, clear, fmtInt } from './dom';
 import { renderBoard, renderResults } from './results';
+import { mountResultImage } from './result-image';
 import { PRACTICE_STEPS, PracticeCoach, PracticeDemo, practiceGuide, practiceRate, type PracticePoint, type PracticeStepId } from './practice';
 import { TrickLabScreen } from './trick-lab';
 import { formatTime, homeShareText, officialUrl, resultShareText, shareOnX, shareTextWithLink, shareableResult, xShareUrl } from './share';
@@ -167,7 +168,11 @@ export class App {
     this.lastPortrait = portrait;
   }
 
+  private resultImage: ReturnType<typeof mountResultImage> | null = null;
+
   private setScreen(el: HTMLElement): void {
+    this.resultImage?.dispose();
+    this.resultImage = null;
     this.updateRankingStatus = null;
     clear(this.screenEl);
     this.screenEl.append(el);
@@ -377,8 +382,7 @@ export class App {
     load('total');
   }
 
-  async share(text: string, fallbackEl: HTMLElement | null): Promise<void> {
-    const url = xShareUrl(officialUrl());
+  async share(text: string, fallbackEl: HTMLElement | null, url = xShareUrl(officialUrl())): Promise<void> {
     const res = await shareOnX(text, {
       open: (u) => {
         const w = window.open(u, '_blank');
@@ -479,6 +483,9 @@ export class App {
     const sent = this.ranking.flush();
     const def = getCourse(result.courseId, result.courseVersion).def;
     const fallbackHolder: { el: HTMLElement | null } = { el: null };
+    const resultText = resultShareText(result, def.name, DOGS[result.dogId].name, null);
+    const resultUrl = 'https://chameleonjp-lab.github.io/inubo/';
+    const openResultText = () => { void this.share(resultText, fallbackHolder.el, resultUrl); };
     const el = renderResults(result, def.name, saved, def.challenge?.label ?? null, {
       retry: () => {
         this.uiSound('retry');
@@ -487,7 +494,8 @@ export class App {
       home: () => this.back(),
       share: () => {
         if (!shareableResult(result)) return;
-        void this.share(resultShareText(result, def.name, DOGS[result.dogId].name, null), fallbackHolder.el);
+        if (this.resultImage) this.resultImage.share();
+        else openResultText();
       },
       ranking: this.rankingFor(result.courseId, result.rulesVersion)
         ? (metric, onState) => {
@@ -499,6 +507,7 @@ export class App {
     fallbackHolder.el = el.querySelector('[data-testid="share-fallback"]');
     this.root.classList.remove('in-game');
     this.setScreen(el);
+    if (shareableResult(result)) this.resultImage = mountResultImage(el, resultText, resultUrl, openResultText, result.dogId);
     const status = el.querySelector<HTMLElement>('.ranking-status')!;
     if (this.ranking.submissionStatus(result.runId) !== 'idle') {
       let previous: SubmissionStatus = 'idle';
