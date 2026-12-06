@@ -57,6 +57,8 @@ export interface BoardRow {
 
 export interface Transport {
   postGuestStart?(runId: string): Promise<SendStatus>;
+  /** Durable append only, never send an existing V1 ID to this queue. */
+  queueGuestBatch?(runId: string, startedAt: number): Promise<void>;
   postStart(s: StartSnapshot): Promise<SendStatus>;
   postFinish(f: FinishPayload): Promise<SendStatus>;
   getBoard(q: BoardQuery): Promise<BoardRow[]>;
@@ -72,6 +74,18 @@ interface OutboxEntry {
 
 const OUTBOX_KEY = 'inubo:v1:rankingOutbox';
 const GUEST_STARTS_KEY = 'inubo:v1:guestStarts';
+const GUEST_RECORD_PREFIX = 'inubo:v2:guestStart:';
+const GUEST_GATE_KEY = 'inubo:v2:guestStartGate';
+const GUEST_DELAY = 60_000;
+const GUEST_UUID = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i;
+interface GuestStart { request: 'legacy' | 'batch'; time: number }
+interface GuestGate { due: number; failures: number }
+interface GuestOptions {
+  /** Activation needs a separately verified registered receiver and Lab readers. */
+  enableBatch?: boolean;
+  now?: () => number;
+  report?: (reason: string) => void;
+}
 export const BOARD_LIMIT = 30;
 
 export type BoardState =
@@ -83,11 +97,15 @@ export type BoardState =
 
 export class RankingClient {
   private flushQueue: Promise<unknown> = Promise.resolve();
+  private readonly guestMemory = new Map<string, GuestStart>();
+  private guestPumpActive = false;
+  private guestGate: GuestGate = {due:0, failures:0};
 
   constructor(
     private transport: Transport | null,
     private store: StorageLike,
     readonly enabled: boolean,
+    private guestOptions: GuestOptions = {},
   ) {}
 
   /** 開始時に参加できるか（ここで固定した値を最後まで使う）。 */
@@ -115,32 +133,131 @@ export class RankingClient {
   /** 送信待ち（まだ受領されていない）件数。 */
   pendingCount(): number {
     const named = Object.values(this.readOutbox()).filter((e) => !e.conflict && (!e.startAcked || (e.finish && !e.finishAcked))).length;
-    return named + (this.transport?.postGuestStart ? this.readGuestStarts().length : 0);
+    return named + this.readGuestQueue().size;
   }
 
   private readGuestStarts(): string[] {
     try {
       const saved: unknown = JSON.parse(this.store.getItem(GUEST_STARTS_KEY) ?? '[]');
-      return Array.isArray(saved) ? saved.filter((id): id is string => typeof id === 'string' &&
-        /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i.test(id)) : [];
+      return Array.isArray(saved) ? saved.filter((id): id is string => typeof id === 'string' && GUEST_UUID.test(id)) : [];
     } catch {
       return [];
     }
   }
 
-  private writeGuestStarts(ids: string[]): void {
-    try {
-      this.store.setItem(GUEST_STARTS_KEY, JSON.stringify(ids));
-    } catch {
-      /* 集計を保存できなくても走行は続ける。 */
-    }
+  private noteGuestIssue(reason: string): void {
+    this.guestOptions.report?.(reason);
+    if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent('lab-play-count-warning', {detail:{slug:'inubo',reason}}));
   }
 
-  /** 公開名がない本番競技では、走行ごとに変わる番号だけを集計用に記録する。 */
+  private readGuestQueue(): Map<string, GuestStart> {
+    // Existing arrays lack timestamps and were owned by V1; never reinterpret
+    // their identity, and always let the V1 representation win a collision.
+    const queue = new Map<string, GuestStart>(this.readGuestStarts().map(id => [id, {request:'legacy',time:0}]));
+    try {
+      for (const key of this.store.keys?.() ?? []) {
+        if (!key.startsWith(GUEST_RECORD_PREFIX)) continue;
+        const id = key.slice(GUEST_RECORD_PREFIX.length);
+        if (!GUEST_UUID.test(id) || queue.has(id)) continue;
+        const rec = JSON.parse(this.store.getItem(key) ?? 'null') as GuestStart | null;
+        if (rec && ['legacy','batch'].includes(rec.request) && Number.isSafeInteger(rec.time) && rec.time >= 0) queue.set(id, rec);
+      }
+    } catch { this.noteGuestIssue('storage_read_failed'); }
+    for (const [id,rec] of this.guestMemory) if (!queue.has(id)) queue.set(id, rec);
+    return queue;
+  }
+
+  private writeGuest(id: string, rec: GuestStart): void {
+    try {
+      if (this.store.keys) this.store.setItem(GUEST_RECORD_PREFIX + id, JSON.stringify(rec));
+      else if (rec.request === 'legacy') this.store.setItem(GUEST_STARTS_KEY, JSON.stringify([...this.readGuestStarts(),id]));
+      else { this.guestMemory.set(id, rec); this.noteGuestIssue('storage_keys_unavailable'); }
+    } catch { this.guestMemory.set(id, rec); this.noteGuestIssue('storage_write_failed'); }
+  }
+
+  private acknowledgeGuest(id: string): void {
+    this.guestMemory.delete(id);
+    try {
+      this.store.removeItem(GUEST_RECORD_PREFIX + id);
+      const old = this.readGuestStarts();
+      if (old.includes(id)) this.store.setItem(GUEST_STARTS_KEY, JSON.stringify(old.filter(key => key !== id)));
+    } catch { this.noteGuestIssue('storage_ack_failed'); }
+  }
+
+  private loadGuestGate(): GuestGate {
+    try {
+      const rec = JSON.parse(this.store.getItem(GUEST_GATE_KEY) ?? 'null') as GuestGate | null;
+      if (rec && Number.isSafeInteger(rec.due) && Number.isSafeInteger(rec.failures) && rec.due >= this.guestGate.due) this.guestGate = rec;
+    } catch { this.noteGuestIssue('storage_gate_read_failed'); }
+    return this.guestGate;
+  }
+
+  private setGuestGate(gate: GuestGate): void {
+    this.guestGate = gate;
+    try { this.store.setItem(GUEST_GATE_KEY, JSON.stringify(gate)); }
+    catch { this.noteGuestIssue('storage_gate_write_failed'); }
+  }
+
+  /** The true competition start records a unique ID; ranking opt-in is immutable. */
   beginGuestRun(id: RunIdentity): void {
     if (!this.enabled || !this.transport?.postGuestStart || id.mode !== 'competition' || id.rankingOptIn) return;
-    const ids = this.readGuestStarts();
-    if (!ids.includes(id.runId)) this.writeGuestStarts([...ids, id.runId].slice(-100));
+    if (!GUEST_UUID.test(id.runId) || this.readGuestQueue().has(id.runId) || this.readOutbox()[id.runId]) return;
+    const time = this.guestOptions.now?.() ?? Date.now();
+    const canBatch = this.guestOptions.enableBatch === true && this.transport.queueGuestBatch && this.store.keys;
+    this.writeGuest(id.runId, {request:canBatch ? 'batch' : 'legacy',time});
+  }
+
+  flushGuestOnClose(): void {
+    const transport = this.transport;
+    if (this.enabled && transport) void this.flushGuestStarts(transport).catch(() => this.noteGuestIssue('close_deferred'));
+  }
+
+  private async flushGuestStarts(transport: Transport): Promise<{sent:number;failed:number}> {
+    let sent = 0, failed = 0;
+    if (this.guestPumpActive) return {sent,failed};
+    this.guestPumpActive = true;
+    const pump = async () => {
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      const entries = [...this.readGuestQueue()].sort((a,b) => a[1].time-b[1].time);
+      for (const [id,rec] of entries) {
+        if (rec.request !== 'batch' || !transport.queueGuestBatch) continue;
+        try { await transport.queueGuestBatch(id,rec.time); this.acknowledgeGuest(id); }
+        catch { failed++; break; }
+      }
+      const next = entries.find(([,rec]) => rec.request === 'legacy');
+      if (!next || !transport.postGuestStart) return;
+      const now = this.guestOptions.now?.() ?? Date.now();
+      const gate = this.loadGuestGate();
+      if (now < gate.due) return;
+      // Reservation is visible across reloads/tabs and guarantees that pagehide
+      // does not skip cooldown. The V1 UUID is the server-level dedupe key.
+      this.setGuestGate({due:now+GUEST_DELAY,failures:gate.failures});
+      let retryAfterMs = 0;
+      try {
+        sent++;
+        const status = await transport.postGuestStart(next[0]);
+        if (status === 'accepted' || status === 'duplicate' || status === 'rejected') {
+          this.acknowledgeGuest(next[0]);
+          this.setGuestGate({due:now+GUEST_DELAY,failures:0});
+          return;
+        }
+        // V1 integration SQL: rejected is NULL or already a named run (both
+        // terminal); tooEarly is the temporary minute cap. Unknown stays pending.
+      } catch (error) {
+        retryAfterMs = typeof error === 'object' && error !== null && 'retryAfterMs' in error &&
+          typeof error.retryAfterMs === 'number' && Number.isFinite(error.retryAfterMs) ? Math.max(0,error.retryAfterMs) : 0;
+      }
+      failed++;
+      const failures = Math.min(gate.failures+1,8);
+      this.setGuestGate({due: Math.max(now+GUEST_DELAY, (this.guestOptions.now?.() ?? Date.now()) +
+        Math.max(Math.min(15*GUEST_DELAY,GUEST_DELAY*2**(failures-1)),retryAfterMs)), failures});
+    };
+    try {
+      if (typeof navigator !== 'undefined' && navigator.locks?.request) {
+        await navigator.locks.request(GUEST_GATE_KEY, {ifAvailable:true}, async lock => {if (lock) await pump();});
+      } else await pump();
+    } finally { this.guestPumpActive = false; }
+    return {sent,failed};
   }
 
   outboxSize(): number {
@@ -240,23 +357,8 @@ export class RankingClient {
         failed++;
       }
     }
-    if (transport.postGuestStart) {
-      for (const runId of this.readGuestStarts()) {
-        try {
-          const status = await transport.postGuestStart(runId);
-          sent++;
-          if (status === 'accepted' || status === 'duplicate' || status === 'rejected' || status === 'conflict') {
-            this.writeGuestStarts(this.readGuestStarts().filter(id => id !== runId));
-          } else {
-            break;
-          }
-        } catch {
-          failed++;
-          break;
-        }
-      }
-    }
-    return { sent, failed };
+    const guests = await this.flushGuestStarts(transport);
+    return { sent:sent+guests.sent, failed:failed+guests.failed };
   }
 
   private update(runId: string, f: (e: OutboxEntry) => void): void {
