@@ -327,3 +327,31 @@ describe('V18 順位と通信', () => {
     expect(states).toEqual(['loading', 'error', 'loading', 'empty', 'loading', 'ready']);
   });
 });
+
+test('壊れた匿名開始の控えがあっても、後ろの正常な控えを再送できる', async () => {
+  const store = new MemoryStorage();
+  const prefix = 'inubo:v2:guestStart:';
+  const broken = '10000000-0000-4000-8000-000000000001';
+  const valid = '10000000-0000-4000-8000-000000000002';
+  const second = '10000000-0000-4000-8000-000000000003';
+  const now = 1_796_655_599_000;
+  store.setItem(prefix + broken, '{"request":');
+  store.setItem(prefix + valid, JSON.stringify({ request:'legacy',time:now }));
+  store.setItem(prefix + second, JSON.stringify({ request:'legacy',time:now+1 }));
+  const server = new MockRankingServer();
+  const issues: string[] = [];
+  const postGuestStart = vi.fn(async (_runId: string) => 'accepted' as const);
+  const client = new RankingClient({
+    postGuestStart, postStart:server.postStart.bind(server),
+    postFinish:server.postFinish.bind(server), getBoard:server.getBoard.bind(server),
+  }, store, true, {now:()=>now,report:reason=>issues.push(reason)});
+  expect(client.pendingCount()).toBe(2);
+  expect(await client.flush()).toEqual({sent:1,failed:0});
+  expect(postGuestStart).toHaveBeenCalledTimes(1);
+  expect(postGuestStart).toHaveBeenCalledWith(valid);
+  expect(store.getItem(prefix + broken)).toBe('{"request":');
+  expect(store.getItem(prefix + valid)).toBeNull();
+  expect(store.getItem(prefix + second)).not.toBeNull();
+  expect(issues).toContain('storage_record_unreadable');
+  expect(await client.flush()).toEqual({sent:0,failed:0});
+});

@@ -159,8 +159,13 @@ export class RankingClient {
         if (!key.startsWith(GUEST_RECORD_PREFIX)) continue;
         const id = key.slice(GUEST_RECORD_PREFIX.length);
         if (!GUEST_UUID.test(id) || queue.has(id)) continue;
-        const rec = JSON.parse(this.store.getItem(key) ?? 'null') as GuestStart | null;
-        if (rec && ['legacy','batch'].includes(rec.request) && Number.isSafeInteger(rec.time) && rec.time >= 0) queue.set(id, rec);
+        try {
+          const rec = JSON.parse(this.store.getItem(key) ?? 'null') as GuestStart | null;
+          if (rec && ['legacy','batch'].includes(rec.request) && Number.isSafeInteger(rec.time) && rec.time >= 0) queue.set(id, rec);
+        } catch {
+          // Leave unreadable data available for recovery and continue reading independent starts.
+          this.noteGuestIssue('storage_record_unreadable');
+        }
       }
     } catch { this.noteGuestIssue('storage_read_failed'); }
     for (const [id,rec] of this.guestMemory) if (!queue.has(id)) queue.set(id, rec);
