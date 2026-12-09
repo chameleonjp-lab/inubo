@@ -1,7 +1,11 @@
 import { BOARD_LIMIT, type BoardQuery, type BoardRow, type FinishPayload, type SendStatus, type StartSnapshot, type Transport } from './client';
 import { FREE_RULES_VERSION } from '../game/rules';
+import { createGuestQueue, createGuestPump } from './guest-queue.mjs';
 
-type Endpoint = 'inubo_ranking_start' | 'inubo_ranking_finish' | 'inubo_ranking_board' | 'start_inubo_guest_play_v1';
+// Do not enable new enrollment until deployed receiver and aggregate readers are verified.
+const ENROLL_NEW_GUEST_BATCH = false;
+
+type Endpoint = 'inubo_ranking_start' | 'inubo_ranking_finish' | 'inubo_ranking_board' | 'start_inubo_guest_play_v1' | 'inubo_record_guest_batch_v1';
 
 const networkError = () => new Error('ランキングに接続できませんでした。');
 
@@ -56,10 +60,10 @@ export function createProductionTransport(): Transport | null {
         redirect: 'error',
         referrerPolicy: 'no-referrer',
         signal: controller.signal,
-        keepalive: endpoint === 'start_inubo_guest_play_v1',
+        keepalive: endpoint === 'start_inubo_guest_play_v1' || endpoint === 'inubo_record_guest_batch_v1',
       });
       if (!response.ok) {
-        if (endpoint === 'start_inubo_guest_play_v1') {
+        if (endpoint === 'start_inubo_guest_play_v1' || endpoint === 'inubo_record_guest_batch_v1') {
           const header = response.headers.get('Retry-After') ?? '';
           const value = /^\d+$/.test(header) ? Number(header)*1000 : Date.parse(header)-Date.now();
           if (Number.isFinite(value) && value > 0) throw Object.assign(networkError(), {retryAfterMs:Math.min(3_600_000,value)});
@@ -76,7 +80,31 @@ export function createProductionTransport(): Transport | null {
     }
   }
 
+  const win = typeof window === 'undefined' ? null : window;
+  const guest = ENROLL_NEW_GUEST_BATCH && win?.indexedDB && win.IDBKeyRange && win.crypto?.randomUUID
+    ? createGuestPump({
+        queue: createGuestQueue({indexedDB: win.indexedDB, keyRange: win.IDBKeyRange, uuid: () => win.crypto.randomUUID()}),
+        uuid: () => win.crypto.randomUUID(),
+        online: () => win.navigator.onLine,
+        send: fields => request('inubo_record_guest_batch_v1', fields),
+        report: reason => win.dispatchEvent(new CustomEvent('lab-play-count-warning', {detail:{slug:'inubo',reason}})),
+      })
+    : null;
+  if (guest && win) {
+    const poll = () => { if (!win.document.hidden) void guest.flush(); };
+    const close = () => { void guest.flush(true); };
+    win.setInterval(poll, 3000);
+    win.addEventListener('online', poll);
+    win.addEventListener('pageshow', poll);
+    win.addEventListener('pagehide', close);
+    win.document.addEventListener('visibilitychange', () => win.document.hidden ? close() : poll());
+  }
+
   return {
+    enrollGuestBatch: ENROLL_NEW_GUEST_BATCH,
+    queueGuestBatch: guest ? async (id, startedAt) => {
+      await guest.append(id, startedAt);
+    } : undefined,
     async postGuestStart(runId) {
       return sendStatus(await request('start_inubo_guest_play_v1', { p_run_id: runId }));
     },
@@ -97,3 +125,4 @@ export function createProductionTransport(): Transport | null {
     },
   };
 }
+
