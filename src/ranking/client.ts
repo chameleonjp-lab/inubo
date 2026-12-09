@@ -100,6 +100,7 @@ export type BoardState =
 export class RankingClient {
   private flushQueue: Promise<unknown> = Promise.resolve();
   private readonly guestMemory = new Map<string, GuestStart>();
+  private readonly guestHandoffs = new Map<string, Promise<void>>();
   private guestPumpActive = false;
   private guestGate: GuestGate = {due:0, failures:0};
 
@@ -174,20 +175,41 @@ export class RankingClient {
     return queue;
   }
 
-  private writeGuest(id: string, rec: GuestStart): void {
+  private writeGuest(id: string, rec: GuestStart): boolean {
     try {
       if (this.store.keys) this.store.setItem(GUEST_RECORD_PREFIX + id, JSON.stringify(rec));
       else if (rec.request === 'legacy') this.store.setItem(GUEST_STARTS_KEY, JSON.stringify([...this.readGuestStarts(),id]));
-      else { this.guestMemory.set(id, rec); this.noteGuestIssue('storage_keys_unavailable'); }
-    } catch { this.guestMemory.set(id, rec); this.noteGuestIssue('storage_write_failed'); }
+      else { this.guestMemory.set(id, rec); this.noteGuestIssue('storage_keys_unavailable'); return false; }
+      return true;
+    } catch { this.guestMemory.set(id, rec); this.noteGuestIssue('storage_write_failed'); return false; }
   }
 
-  private acknowledgeGuest(id: string): void {
-    this.guestMemory.delete(id);
+  private handoffGuestBatch(id: string, rec: GuestStart, transport: Transport): Promise<void> {
+    const active = this.guestHandoffs.get(id);
+    if (active) return active;
+    const operation = Promise.resolve().then(async () => {
+      if (!transport.queueGuestBatch) throw new Error('Guest batch journal unavailable');
+      // The transport method only commits to local IndexedDB; it never sends.
+      await transport.queueGuestBatch(id, rec.time);
+      this.acknowledgeGuest(id, 'batch', rec.time);
+    }).finally(() => this.guestHandoffs.delete(id));
+    this.guestHandoffs.set(id, operation);
+    return operation;
+  }
+
+  private acknowledgeGuest(id: string, route: GuestStart['request'], at?: number): void {
+    const memory = this.guestMemory.get(id);
+    if (memory?.request === route && (at === undefined || memory.time === at))
+      this.guestMemory.delete(id);
     try {
-      this.store.removeItem(GUEST_RECORD_PREFIX + id);
-      const old = this.readGuestStarts();
-      if (old.includes(id)) this.store.setItem(GUEST_STARTS_KEY, JSON.stringify(old.filter(key => key !== id)));
+      const key = GUEST_RECORD_PREFIX + id;
+      const rec = JSON.parse(this.store.getItem(key) ?? 'null') as GuestStart | null;
+      if (rec?.request === route && (at === undefined || rec.time === at)) this.store.removeItem(key);
+      // A v2 IndexedDB append is not a server acknowledgment for a V1 row.
+      if (route === 'legacy') {
+        const old = this.readGuestStarts();
+        if (old.includes(id)) this.store.setItem(GUEST_STARTS_KEY, JSON.stringify(old.filter(key => key !== id)));
+      }
     } catch { this.noteGuestIssue('storage_ack_failed'); }
   }
 
@@ -211,7 +233,13 @@ export class RankingClient {
     if (!GUEST_UUID.test(id.runId) || this.readGuestQueue().has(id.runId) || this.readOutbox()[id.runId]) return;
     const time = this.guestOptions.now?.() ?? Date.now();
     const canBatch = (this.guestOptions.enableBatch ?? this.transport.enrollGuestBatch) === true && this.transport.queueGuestBatch && this.store.keys;
-    this.writeGuest(id.runId, {request:canBatch ? 'batch' : 'legacy',time});
+    const record: GuestStart = {request:canBatch ? 'batch' : 'legacy',time};
+    if (!this.writeGuest(id.runId, record) && record.request === 'batch') {
+      // A tab can close before the next pump, even while offline. Start the
+      // local durable handoff immediately if the synchronous journal is full.
+      void this.handoffGuestBatch(id.runId, record, this.transport)
+        .catch(() => this.noteGuestIssue('batch_backup_deferred'));
+    }
   }
 
   flushGuestOnClose(): void {
@@ -224,13 +252,13 @@ export class RankingClient {
     if (this.guestPumpActive) return {sent,failed};
     this.guestPumpActive = true;
     const pump = async () => {
-      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
       const entries = [...this.readGuestQueue()].sort((a,b) => a[1].time-b[1].time);
       for (const [id,rec] of entries) {
         if (rec.request !== 'batch' || !transport.queueGuestBatch) continue;
-        try { await transport.queueGuestBatch(id,rec.time); this.acknowledgeGuest(id); }
+        try { await this.handoffGuestBatch(id,rec,transport); }
         catch { failed++; break; }
       }
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
       const next = entries.find(([,rec]) => rec.request === 'legacy');
       if (!next || !transport.postGuestStart) return;
       const now = this.guestOptions.now?.() ?? Date.now();
@@ -244,7 +272,7 @@ export class RankingClient {
         sent++;
         const status = await transport.postGuestStart(next[0]);
         if (status === 'accepted' || status === 'duplicate' || status === 'rejected') {
-          this.acknowledgeGuest(next[0]);
+          this.acknowledgeGuest(next[0], 'legacy');
           this.setGuestGate({due:now+GUEST_DELAY,failures:0});
           return;
         }
