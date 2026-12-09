@@ -89,7 +89,8 @@ export function createGuestQueue({indexedDB, keyRange, uuid, name = 'inubo:guest
         if (advanced) {
           row.ack=Math.min(accepted,receivedTo);
           row.failures=row.ack<receivedTo ? 1 : 0;
-          row.due=now+Math.max(MINUTE,1000*floorSecs);
+          if (row.ack===row.total) delete row.due;
+          else row.due=now+Math.max(MINUTE,1000*floorSecs);
         } else if ((answer?.status==='invalid' && ['invalid_input','invalid_receipts','day_before_rollout'].includes(answer.reason)) ||
                    (answer?.status==='conflict' && answer.reason==='receipt_mismatch')) {
           row.terminal=answer.reason;
