@@ -56,6 +56,8 @@ export interface BoardRow {
 }
 
 export interface Transport {
+  /** Enables only newly recorded anonymous starts; old routes are retained. */
+  readonly enrollGuestBatch?: boolean;
   postGuestStart?(runId: string): Promise<SendStatus>;
   /** Durable append only, never send an existing V1 ID to this queue. */
   queueGuestBatch?(runId: string, startedAt: number): Promise<void>;
@@ -208,7 +210,7 @@ export class RankingClient {
     if (!this.enabled || !this.transport?.postGuestStart || id.mode !== 'competition' || id.rankingOptIn) return;
     if (!GUEST_UUID.test(id.runId) || this.readGuestQueue().has(id.runId) || this.readOutbox()[id.runId]) return;
     const time = this.guestOptions.now?.() ?? Date.now();
-    const canBatch = this.guestOptions.enableBatch === true && this.transport.queueGuestBatch && this.store.keys;
+    const canBatch = (this.guestOptions.enableBatch ?? this.transport.enrollGuestBatch) === true && this.transport.queueGuestBatch && this.store.keys;
     this.writeGuest(id.runId, {request:canBatch ? 'batch' : 'legacy',time});
   }
 
@@ -389,3 +391,4 @@ export class RankingClient {
     }
   }
 }
+
