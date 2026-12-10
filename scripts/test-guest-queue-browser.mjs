@@ -107,4 +107,71 @@ try {
  assert.deepEqual(actualRequests,[]);
  await isolated.close();
  console.log('Full primary storage preserves the original day in IndexedDB while offline; old V1 entries remain intact on handoff.');
+
+ const drain = await browser.newContext({serviceWorkers:'block'});
+ const transpile = input => ts.transpileModule(input,{
+  compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.ESNext},
+ }).outputText;
+ const production = await readFile(new URL('../src/ranking/production.ts',import.meta.url),'utf8');
+ const baseFixture = production.replace("from './client';","from '/client.mjs';")
+  .replace("from './guest-queue.mjs';","from '/guest-queue.mjs';")
+  .replace("import { FREE_RULES_VERSION } from '../game/rules';","const FREE_RULES_VERSION = 'rules-freestyle-3';")
+  .replace('import.meta.env.VITE_INUBO_SUPABASE_URL','"https://inubo.test"')
+  .replace('import.meta.env.VITE_INUBO_SUPABASE_PUBLISHABLE_KEY','"sb_publishable_fixture"');
+ assert.match(baseFixture,/const ENROLL_NEW_GUEST_BATCH = false;/);
+ assert.match(baseFixture,/const DRAIN_SAVED_GUEST_BATCH = false;/);
+ const versions = {
+  '/active.mjs':transpile(baseFixture.replace('const ENROLL_NEW_GUEST_BATCH = false;','const ENROLL_NEW_GUEST_BATCH = true;')),
+  '/drain.mjs':transpile(baseFixture.replace('const DRAIN_SAVED_GUEST_BATCH = false;','const DRAIN_SAVED_GUEST_BATCH = true;')),
+ };
+ const traffic=[], external=[];
+ await drain.route('**/*',r=>{
+  const u=new URL(r.request().url());
+  if(u.origin!=='https://inubo.test'){external.push(u.origin);return r.abort();}
+  if(u.pathname==='/guest-queue.mjs')return r.fulfill({contentType:'application/javascript',body:source});
+  if(u.pathname==='/client.mjs')return r.fulfill({contentType:'application/javascript',body:escaped});
+  if(versions[u.pathname])return r.fulfill({contentType:'application/javascript',body:versions[u.pathname]});
+  if(u.pathname.startsWith('/rest/v1/rpc/')){
+   const body=r.request().postDataJSON();
+   traffic.push([u.pathname.split('/').at(-1),body]);
+   if(u.pathname.endsWith('/inubo_record_guest_batch_v1'))return r.fulfill({json:{status:'accepted',accepted_total:body.p_total}});
+   assert.ok(u.pathname.endsWith('/start_inubo_guest_play_v1'));
+   return r.fulfill({json:'accepted'});
+  }
+  const module=u.pathname==='/active'?'/active.mjs':'/drain.mjs';
+  return r.fulfill({contentType:'text/html',body:'<script type="module">import {createProductionTransport} from '+JSON.stringify(module)+'; import {RankingClient} from "/client.mjs"; const store={getItem:k=>localStorage.getItem(k),setItem:(k,v)=>localStorage.setItem(k,v),removeItem:k=>localStorage.removeItem(k),keys:()=>Object.keys(localStorage)}; window.transport=createProductionTransport(); window.client=new RankingClient(window.transport,store,true);</script>'});
+ });
+ const oldPage=await drain.newPage();
+ await oldPage.clock.setFixedTime(start);
+ await oldPage.goto('https://inubo.test/active');
+ await oldPage.waitForFunction(()=>!!window.transport);
+ assert.equal(await oldPage.evaluate(()=>window.transport.enrollGuestBatch),true);
+ const savedId=randomUUID(), newId=randomUUID();
+ await oldPage.evaluate(id=>{Object.defineProperty(navigator,'onLine',{value:false,configurable:true});
+  window.client.beginGuestRun({runId:id,mode:'competition',rankingOptIn:false});
+ },savedId);
+ // Keep this receipt in primary storage until the paused version loads.
+ await oldPage.goto('about:blank');
+ assert.equal(traffic.length,0);
+ await oldPage.clock.setFixedTime(start+65_000);
+ await oldPage.goto('https://inubo.test/drain');
+ await oldPage.waitForFunction(()=>!!window.transport);
+ assert.equal(await oldPage.evaluate(()=>window.transport.enrollGuestBatch),false);
+ const batchResponse=oldPage.waitForResponse('**/inubo_record_guest_batch_v1',{timeout:5000});
+ await oldPage.evaluate(async id=>{
+  window.client.beginGuestRun({runId:id,mode:'competition',rankingOptIn:false});
+  await window.client.flush();
+  window.dispatchEvent(new Event('pagehide'));
+ },newId);
+ await batchResponse;
+ assert.deepEqual(traffic.filter(([rpc])=>rpc==='start_inubo_guest_play_v1'),[
+  ['start_inubo_guest_play_v1',{p_run_id:newId}],
+ ]);
+ const batches=traffic.filter(([rpc])=>rpc==='inubo_record_guest_batch_v1');
+ assert.equal(batches.length,1);
+ assert.equal(batches[0][1].p_play_day,'2026-12-09');
+ assert.deepEqual(batches[0][1].p_receipts,[savedId]);
+ assert.deepEqual(external,[]);
+ await drain.close();
+ console.log('Paused enrollment keeps saved receipts on the batch route, with new starts on the legacy route.');
 }finally{await browser.close();}
