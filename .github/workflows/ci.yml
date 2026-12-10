@@ -66,6 +66,9 @@ jobs:
               sudo apt-get install -y --no-install-recommends fonts-ipafont-gothic
             }
           fi
+      - name: Check guest start recovery without external network
+        if: matrix.shard == 1
+        run: node scripts/test-guest-queue-browser.mjs
       - run: npm run test:e2e -- --shard=${{ matrix.shard }}/4
 
   review:
