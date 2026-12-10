@@ -4,6 +4,9 @@ import { createGuestQueue, createGuestPump } from './guest-queue.mjs';
 
 // Do not enable new enrollment until deployed receiver and aggregate readers are verified.
 const ENROLL_NEW_GUEST_BATCH = false;
+// Enable alongside initial rollout; keep it enabled when pausing new enrollment.
+// Both flags stay off until the receiver and aggregate readers are verified.
+const DRAIN_SAVED_GUEST_BATCH = false;
 
 type Endpoint = 'inubo_ranking_start' | 'inubo_ranking_finish' | 'inubo_ranking_board' | 'start_inubo_guest_play_v1' | 'inubo_record_guest_batch_v1';
 
@@ -81,7 +84,7 @@ export function createProductionTransport(): Transport | null {
   }
 
   const win = typeof window === 'undefined' ? null : window;
-  const guest = ENROLL_NEW_GUEST_BATCH && win?.indexedDB && win.IDBKeyRange && win.crypto?.randomUUID
+  const guest = (ENROLL_NEW_GUEST_BATCH || DRAIN_SAVED_GUEST_BATCH) && win?.indexedDB && win.IDBKeyRange && win.crypto?.randomUUID
     ? createGuestPump({
         queue: createGuestQueue({indexedDB: win.indexedDB, keyRange: win.IDBKeyRange, uuid: () => win.crypto.randomUUID()}),
         uuid: () => win.crypto.randomUUID(),
