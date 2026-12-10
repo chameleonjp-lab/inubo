@@ -185,6 +185,20 @@ try {
   window.dispatchEvent(new Event('pagehide'));
  },newId);
  await batchResponse;
+ await reopened.waitForFunction(()=>new Promise(resolve=>{
+  const request=indexedDB.open('inubo:guest-batch:v1');
+  request.onupgradeneeded=()=>request.transaction.abort();
+  request.onerror=()=>resolve(false);
+  request.onsuccess=()=>{
+   const db=request.result;
+   const read=db.transaction('days','readonly').objectStore('days').get('2026-12-09');
+   read.onerror=()=>{db.close();resolve(false);};
+   read.onsuccess=()=>{db.close();resolve(read.result?.ack===1&&read.result.total===1);};
+  };
+ }),null,{timeout:5000});
+ await reopened.reload();
+ await reopened.waitForFunction(()=>!!window.transport);
+ await reopened.evaluate(()=>window.dispatchEvent(new Event('pagehide')));
  assert.deepEqual(traffic.filter(([rpc])=>rpc==='start_inubo_guest_play_v1'),[
   ['start_inubo_guest_play_v1',{p_run_id:newId}],
  ]);
