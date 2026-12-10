@@ -108,6 +108,7 @@ try {
  await isolated.close();
  console.log('Full primary storage preserves the original day in IndexedDB while offline; old V1 entries remain intact on handoff.');
 
+ for(const storageFull of [false,true]){
  const drain = await browser.newContext({serviceWorkers:'block'});
  const transpile = input => ts.transpileModule(input,{
   compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.ESNext},
@@ -141,6 +142,13 @@ try {
   const module=u.pathname==='/active'?'/active.mjs':'/drain.mjs';
   return r.fulfill({contentType:'text/html',body:'<script type="module">import {createProductionTransport} from '+JSON.stringify(module)+'; import {RankingClient} from "/client.mjs"; const store={getItem:k=>localStorage.getItem(k),setItem:(k,v)=>localStorage.setItem(k,v),removeItem:k=>localStorage.removeItem(k),keys:()=>Object.keys(localStorage)}; window.transport=createProductionTransport(); window.client=new RankingClient(window.transport,store,true);</script>'});
  });
+ if(storageFull) await drain.addInitScript(()=>{
+  const setter=Storage.prototype.setItem;
+  Storage.prototype.setItem=function(key,value){
+   if(key.startsWith('inubo:v2:guestStart:'))throw new DOMException('fixture storage full','QuotaExceededError');
+   return setter.call(this,key,value);
+  };
+ });
  const oldPage=await drain.newPage();
  await oldPage.clock.setFixedTime(start);
  await oldPage.goto('https://inubo.test/active');
@@ -150,20 +158,47 @@ try {
  await oldPage.evaluate(id=>{Object.defineProperty(navigator,'onLine',{value:false,configurable:true});
   window.client.beginGuestRun({runId:id,mode:'competition',rankingOptIn:false});
  },savedId);
- // Keep this receipt in primary storage until the paused version loads.
- await oldPage.goto('about:blank');
+ if(storageFull) await oldPage.waitForFunction(id=>new Promise(resolve=>{
+  const request=indexedDB.open('inubo:guest-batch:v1');
+  request.onupgradeneeded=()=>request.transaction.abort();
+  request.onerror=()=>resolve(false);
+  request.onsuccess=()=>{
+   const db=request.result;
+   const read=db.transaction('starts','readonly').objectStore('starts').index('id').get(id);
+   read.onerror=()=>{db.close();resolve(false);};
+   read.onsuccess=()=>{db.close();resolve(read.result?.id===id);};
+  };
+ }),savedId,{timeout:5000});
+ assert.equal((await oldPage.evaluate(id=>!!localStorage.getItem('inubo:v2:guestStart:'+id),savedId)),!storageFull);
+ // Close the page after its chosen local journal has committed.
+ await oldPage.close();
+ const reopened = await drain.newPage();
  assert.equal(traffic.length,0);
- await oldPage.clock.setFixedTime(start+65_000);
- await oldPage.goto('https://inubo.test/drain');
- await oldPage.waitForFunction(()=>!!window.transport);
- assert.equal(await oldPage.evaluate(()=>window.transport.enrollGuestBatch),false);
- const batchResponse=oldPage.waitForResponse('**/inubo_record_guest_batch_v1',{timeout:5000});
- await oldPage.evaluate(async id=>{
+ await reopened.clock.setFixedTime(start+65_000);
+ const batchResponse=reopened.waitForResponse('**/inubo_record_guest_batch_v1',{timeout:5000});
+ await reopened.goto('https://inubo.test/drain');
+ await reopened.waitForFunction(()=>!!window.transport);
+ assert.equal(await reopened.evaluate(()=>window.transport.enrollGuestBatch),false);
+ await reopened.evaluate(async id=>{
   window.client.beginGuestRun({runId:id,mode:'competition',rankingOptIn:false});
   await window.client.flush();
   window.dispatchEvent(new Event('pagehide'));
  },newId);
  await batchResponse;
+ await reopened.waitForFunction(()=>new Promise(resolve=>{
+  const request=indexedDB.open('inubo:guest-batch:v1');
+  request.onupgradeneeded=()=>request.transaction.abort();
+  request.onerror=()=>resolve(false);
+  request.onsuccess=()=>{
+   const db=request.result;
+   const read=db.transaction('days','readonly').objectStore('days').get('2026-12-09');
+   read.onerror=()=>{db.close();resolve(false);};
+   read.onsuccess=()=>{db.close();resolve(read.result?.ack===1&&read.result.total===1);};
+  };
+ }),null,{timeout:5000});
+ await reopened.reload();
+ await reopened.waitForFunction(()=>!!window.transport);
+ await reopened.evaluate(()=>window.dispatchEvent(new Event('pagehide')));
  assert.deepEqual(traffic.filter(([rpc])=>rpc==='start_inubo_guest_play_v1'),[
   ['start_inubo_guest_play_v1',{p_run_id:newId}],
  ]);
@@ -173,5 +208,6 @@ try {
  assert.deepEqual(batches[0][1].p_receipts,[savedId]);
  assert.deepEqual(external,[]);
  await drain.close();
- console.log('Paused enrollment keeps saved receipts on the batch route, with new starts on the legacy route.');
+ console.log('Paused enrollment with '+(storageFull?'IndexedDB-only':'primary storage')+': only the old ID uses the batch route.');
+ }
 }finally{await browser.close();}
