@@ -68,7 +68,9 @@ jobs:
           fi
       - name: Check guest start recovery without external network
         if: matrix.shard == 1
-        run: node scripts/test-guest-queue-browser.mjs
+        run: |
+          node scripts/test-guest-queue-browser.mjs
+          node scripts/test-guest-primary-close.mjs
       - run: npm run test:e2e -- --shard=${{ matrix.shard }}/4
 
   review:
