@@ -314,9 +314,9 @@ export class RankingClient {
       if(row.id==='admission'&&row.gate&&Number.isSafeInteger(row.gate.due)&&
           Number.isSafeInteger(row.gate.failures)&&row.gate.due>=this.guestGate.due) {
         this.guestGate=row.gate;
-      } else if(GUEST_UUID.test(row.id)&&Number.isSafeInteger(row.time)&&row.time! >= 0) {
-        restored.set(row.id,row.time!);
-        if(!this.guestMemory.has(row.id))this.guestMemory.set(row.id,{request:'legacy',time:row.time!});
+      } else if(GUEST_UUID.test(row.id)&&typeof row.time==='number'&&Number.isSafeInteger(row.time)&&row.time>=0) {
+        restored.set(row.id,row.time);
+        if(!this.guestMemory.has(row.id))this.guestMemory.set(row.id,{request:'legacy',time:row.time});
       }
     }
     for(const [id,time] of this.legacyFromDisk)if(!restored.has(id)){
@@ -371,7 +371,14 @@ export class RankingClient {
     this.guestPumpActive = true;
     const pump = async () => {
       if(globalThis.indexedDB)await this.restoreGuestLegacy();
-      const entries = [...this.readGuestQueue()].sort((a,b) => a[1].time-b[1].time);
+      const entries = [...this.readGuestQueue()].filter(([id,rec])=>{
+        if(rec.request==='batch'&&this.legacyFromDisk.has(id)){
+          // Conflicting routes must not turn one play into two counted starts.
+          this.noteGuestIssue('legacy_backup_route_conflict');
+          return false;
+        }
+        return true;
+      }).sort((a,b) => a[1].time-b[1].time);
       for (const [id,rec] of entries) {
         if (rec.request !== 'batch' || !transport.queueGuestBatch) continue;
         try { await this.handoffGuestBatch(id,rec,transport); }
