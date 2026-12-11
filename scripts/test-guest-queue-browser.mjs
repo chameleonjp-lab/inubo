@@ -264,7 +264,22 @@ time=start+5000;p=await open();await p.evaluate(()=>client.flush());
 assert.deepEqual(calls,[{p_run_id:original}],'same UUID must survive offline close with both production flags off');
 await p.close();
 time=start+65000;p=await open();await p.evaluate(()=>client.flush());assert.equal(calls.length,1);await p.close();
-time=start+605000;p=await open();await p.evaluate(()=>client.flush());assert.deepEqual(calls,Array(2).fill({p_run_id:original}));
+time=start+605000;p=await open();
+await p.evaluate(async({id,time})=>{
+ const localKey='inubo:v2:guestStart:'+id;
+ let alternate=JSON.stringify({request:'batch',time});
+ let batchCalls=0;
+ const store={getItem:k=>k===localKey?alternate:localStorage.getItem(k),
+  setItem:(k,v)=>localStorage.setItem(k,v),removeItem:k=>localStorage.removeItem(k),
+  keys:()=>alternate?[...Object.keys(localStorage),localKey]:Object.keys(localStorage)};
+ const {RankingClient}=await import('/client.mjs');
+ const draft=new RankingClient({...transport,queueGuestBatch:async()=>{batchCalls++;}},store,true);
+ await draft.flush();
+ if(batchCalls!==0)throw Error('do not hand off a conflicting batch copy');
+ alternate=null;
+ await draft.flush();
+}, {id:original,time:start});
+assert.deepEqual(calls,Array(2).fill({p_run_id:original}));
 await p.close();time=start+905000;p=await open();await p.evaluate(()=>client.flush());assert.equal(calls.length,2);assert.deepEqual(forbidden,[]);
 await c.close();
 console.log('chromium: exact original legacy UUID across full local-storage denial, close, 600s, ACK, reopen');
