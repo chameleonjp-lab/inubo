@@ -75,6 +75,16 @@ try{
         assert.deepEqual(kept,{request:'batch',time:ts+1});
         assert.deepEqual(batches,[],'a visible batch/legacy collision must not switch routes');
         assert.deepEqual(starts,[]);
+        // A held record must not starve another valid start in the same tab.
+        const next = id.slice(0, -1) + '3';
+        await p.evaluate(async ({next, ts})=>{
+          window.clock=ts+1000;
+          ranking.beginGuestRun({runId:next,mode:'competition',rankingOptIn:false});
+          await ranking.flush();
+        },{next,ts});
+        assert.deepEqual(starts,[next]);
+        assert.deepEqual(batches,[]);
+        assert.deepEqual(await p.evaluate(k=>JSON.parse(localStorage.getItem(k)),key),kept);
       }else{
         await p.evaluate(()=>{window.allowSave=true;ranking.flushGuestOnClose();});
         await p.close();
