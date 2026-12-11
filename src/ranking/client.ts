@@ -301,8 +301,23 @@ export class RankingClient {
   }
 
   private backupGuestLegacy() {
-    if(!globalThis.indexedDB)return undefined;
-    return this.legacyBackup??=new GuestLegacyBackup();
+    try {
+      if (!globalThis.indexedDB) return undefined;
+      return this.legacyBackup ??= new GuestLegacyBackup();
+    } catch { return undefined; }
+  }
+
+  private recoverGuestLegacyPrimary(): void {
+    if (!this.store.keys) return;
+    const oldIds = new Set(this.readGuestStarts());
+    for (const [id, rec] of this.guestMemory) {
+      if (rec.request !== 'legacy' || this.legacyFromDisk.has(id) || oldIds.has(id)) continue;
+      try {
+        const raw = this.store.getItem(GUEST_RECORD_PREFIX + id);
+        if (raw !== null) continue; // A recovered tab must not replace either route's receipt.
+        if (this.writeGuest(id, rec)) this.guestMemory.delete(id);
+      } catch { /* Keep the in-memory receipt until its destination is readable. */ }
+    }
   }
 
   private async restoreGuestLegacy() {
@@ -362,7 +377,10 @@ export class RankingClient {
 
   flushGuestOnClose(): void {
     const transport = this.transport;
-    if (this.enabled && transport) void this.flushGuestStarts(transport).catch(() => this.noteGuestIssue('close_deferred'));
+    if (this.enabled && transport) {
+      this.recoverGuestLegacyPrimary();
+      void this.flushGuestStarts(transport).catch(() => this.noteGuestIssue('close_deferred'));
+    }
   }
 
   private async flushGuestStarts(transport: Transport): Promise<{sent:number;failed:number}> {
@@ -370,8 +388,13 @@ export class RankingClient {
     if (this.guestPumpActive) return {sent,failed};
     this.guestPumpActive = true;
     const pump = async () => {
-      if(globalThis.indexedDB)await this.restoreGuestLegacy();
+      if (this.backupGuestLegacy()) await this.restoreGuestLegacy();
       const entries = [...this.readGuestQueue()].filter(([id,rec])=>{
+        const captured = this.guestMemory.get(id);
+        if (captured && (captured.request !== rec.request || (rec.time !== 0 && captured.time !== rec.time))) {
+          this.noteGuestIssue('storage_guest_record_conflict');
+          return false;
+        }
         if(rec.request==='batch'&&this.legacyFromDisk.has(id)){
           // Conflicting routes must not turn one play into two counted starts.
           this.noteGuestIssue('legacy_backup_route_conflict');
