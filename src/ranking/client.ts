@@ -97,10 +97,89 @@ export type BoardState =
   | { kind: 'empty' }
   | { kind: 'error'; message: string };
 
+class GuestLegacyBackup {
+  private opening?: Promise<IDBDatabase | null>;
+  private creating = false;
+
+  private open(create: boolean): Promise<IDBDatabase | null> {
+    if (this.opening) return create && !this.creating
+      ? this.opening.then(db => db ?? this.open(true)) : this.opening;
+    this.creating = create;
+    this.opening = new Promise<IDBDatabase | null>(resolve => {
+      try {
+        const req = globalThis.indexedDB.open('inubo:guest-legacy-rescue:v1');
+        let blocked = false;
+        req.onupgradeneeded = () => {
+          if (create) req.result.createObjectStore('receipts', {keyPath:'id'});
+          else req.transaction?.abort();
+        };
+        req.onblocked = () => {blocked=true;resolve(null);};
+        req.onerror = () => resolve(null);
+        req.onsuccess = () => {
+          const db=req.result;
+          if (blocked || !db.objectStoreNames.contains('receipts')) {db.close();resolve(null);return;}
+          db.onversionchange=()=>{db.close();this.opening=undefined;};
+          resolve(db);
+        };
+      } catch {resolve(null);}
+    }).then(db=>{if(!db)this.opening=undefined;return db;});
+    return this.opening;
+  }
+
+  private async transaction<T>(mode: IDBTransactionMode, create: boolean,
+    work:(store:IDBObjectStore,set:(value:T)=>void)=>void):Promise<T | undefined> {
+    const db=await this.open(create);
+    if(!db)return undefined;
+    return new Promise(resolve=>{
+      try {
+        const tx=db.transaction('receipts',mode);
+        let out:T | undefined;
+        work(tx.objectStore('receipts'), value=>{out=value;});
+        tx.oncomplete=()=>resolve(out);
+        tx.onabort=tx.onerror=()=>resolve(undefined);
+      } catch {resolve(undefined);}
+    });
+  }
+
+  save(id:string,time:number) {
+    return this.transaction<boolean>('readwrite',true,(store,reply)=>{
+      const req=store.get(id);
+      req.onsuccess=()=>{
+        if(req.result===undefined)store.add({id,time});
+        reply(req.result===undefined || req.result.time===time);
+      };
+    });
+  }
+  list() {
+    return this.transaction<Array<{id:string;time?:number;gate?:GuestGate}>>('readonly',false,(store,reply)=>{
+      const req=store.getAll();req.onsuccess=()=>reply(req.result);
+    });
+  }
+  async remove(id:string,time:number) {
+    await this.transaction('readwrite',false,store=>{
+      const req=store.get(id);req.onsuccess=()=>{if(req.result?.time===time)store.delete(id);};
+    });
+  }
+  defer(gate:GuestGate) {
+    return this.transaction<GuestGate>('readwrite',true,(store,reply)=>{
+      const req=store.get('admission');
+      req.onsuccess=()=>{
+        const prior=req.result?.gate as GuestGate | undefined;
+        const chosen=prior&&Number.isSafeInteger(prior.due)&&prior.due>gate.due?prior:gate;
+        store.put({id:'admission',gate:chosen});
+        reply(chosen);
+      };
+    });
+  }
+}
+
 export class RankingClient {
   private flushQueue: Promise<unknown> = Promise.resolve();
   private readonly guestMemory = new Map<string, GuestStart>();
   private readonly guestHandoffs = new Map<string, Promise<void>>();
+  private readonly legacyWrites = new Map<string, Promise<void>>();
+  private readonly legacyFromDisk = new Map<string,number>();
+  private legacyBackup?: GuestLegacyBackup;
   private guestPumpActive = false;
   private guestGate: GuestGate = {due:0, failures:0};
 
@@ -221,10 +300,40 @@ export class RankingClient {
     return this.guestGate;
   }
 
-  private setGuestGate(gate: GuestGate): void {
+  private backupGuestLegacy() {
+    if(!globalThis.indexedDB)return undefined;
+    return this.legacyBackup??=new GuestLegacyBackup();
+  }
+
+  private async restoreGuestLegacy() {
+    if(this.legacyWrites.size)await Promise.all(this.legacyWrites.values());
+    const rows=await this.backupGuestLegacy()?.list();
+    if(rows===undefined)return;
+    const restored=new Map<string,number>();
+    for(const row of rows) {
+      if(row.id==='admission'&&row.gate&&Number.isSafeInteger(row.gate.due)&&
+          Number.isSafeInteger(row.gate.failures)&&row.gate.due>=this.guestGate.due) {
+        this.guestGate=row.gate;
+      } else if(GUEST_UUID.test(row.id)&&Number.isSafeInteger(row.time)&&row.time! >= 0) {
+        restored.set(row.id,row.time!);
+        if(!this.guestMemory.has(row.id))this.guestMemory.set(row.id,{request:'legacy',time:row.time!});
+      }
+    }
+    for(const [id,time] of this.legacyFromDisk)if(!restored.has(id)){
+      const rec=this.guestMemory.get(id);
+      if(rec?.request==='legacy'&&rec.time===time)this.guestMemory.delete(id);
+    }
+    this.legacyFromDisk.clear();
+    for(const [id,time] of restored)this.legacyFromDisk.set(id,time);
+  }
+
+  private async setGuestGate(gate: GuestGate) {
     this.guestGate = gate;
     try { this.store.setItem(GUEST_GATE_KEY, JSON.stringify(gate)); }
-    catch { this.noteGuestIssue('storage_gate_write_failed'); }
+    catch {
+      this.noteGuestIssue('storage_gate_write_failed');
+      this.guestGate=(await this.backupGuestLegacy()?.defer(gate))??gate;
+    }
   }
 
   /** The true competition start records a unique ID; ranking opt-in is immutable. */
@@ -234,11 +343,20 @@ export class RankingClient {
     const time = this.guestOptions.now?.() ?? Date.now();
     const canBatch = (this.guestOptions.enableBatch ?? this.transport.enrollGuestBatch) === true && this.transport.queueGuestBatch && this.store.keys;
     const record: GuestStart = {request:canBatch ? 'batch' : 'legacy',time};
-    if (!this.writeGuest(id.runId, record) && record.request === 'batch') {
-      // A tab can close before the next pump, even while offline. Start the
-      // local durable handoff immediately if the synchronous journal is full.
-      void this.handoffGuestBatch(id.runId, record, this.transport)
-        .catch(() => this.noteGuestIssue('batch_backup_deferred'));
+    if (!this.writeGuest(id.runId, record)) {
+      if(record.request==='batch') {
+        void this.handoffGuestBatch(id.runId, record, this.transport)
+          .catch(() => this.noteGuestIssue('batch_backup_deferred'));
+      } else {
+        const backup=this.backupGuestLegacy();
+        if(backup) {
+          const saved=backup.save(id.runId,time).then(ok=>{
+            if(ok)this.legacyFromDisk.set(id.runId,time);
+            else this.noteGuestIssue('legacy_backup_deferred');
+          }).finally(()=>this.legacyWrites.delete(id.runId));
+          this.legacyWrites.set(id.runId,saved);
+        }
+      }
     }
   }
 
@@ -252,6 +370,7 @@ export class RankingClient {
     if (this.guestPumpActive) return {sent,failed};
     this.guestPumpActive = true;
     const pump = async () => {
+      if(globalThis.indexedDB)await this.restoreGuestLegacy();
       const entries = [...this.readGuestQueue()].sort((a,b) => a[1].time-b[1].time);
       for (const [id,rec] of entries) {
         if (rec.request !== 'batch' || !transport.queueGuestBatch) continue;
@@ -266,14 +385,19 @@ export class RankingClient {
       if (now < gate.due) return;
       // Reservation is visible across reloads/tabs and guarantees that pagehide
       // does not skip cooldown. The V1 UUID is the server-level dedupe key.
-      this.setGuestGate({due:now+GUEST_DELAY,failures:gate.failures});
+      await this.setGuestGate({due:now+GUEST_DELAY,failures:gate.failures});
       let retryAfterMs = 0;
       try {
         sent++;
         const status = await transport.postGuestStart(next[0]);
         if (status === 'accepted' || status === 'duplicate' || status === 'rejected') {
+          const rescued=this.legacyFromDisk.get(next[0]);
+          if(rescued!==undefined){
+            await this.backupGuestLegacy()?.remove(next[0],rescued);
+            this.legacyFromDisk.delete(next[0]);
+          }
           this.acknowledgeGuest(next[0], 'legacy');
-          this.setGuestGate({due:now+GUEST_DELAY,failures:0});
+          await this.setGuestGate({due:now+GUEST_DELAY,failures:0});
           return;
         }
         // V1 integration SQL: rejected is NULL or already a named run (both
@@ -284,7 +408,7 @@ export class RankingClient {
       }
       failed++;
       const failures = Math.min(gate.failures+1,8);
-      this.setGuestGate({due: Math.max(now+GUEST_DELAY, (this.guestOptions.now?.() ?? Date.now()) +
+      await this.setGuestGate({due: Math.max(now+GUEST_DELAY, (this.guestOptions.now?.() ?? Date.now()) +
         Math.max(Math.min(15*GUEST_DELAY,GUEST_DELAY*2**(failures-1)),retryAfterMs)), failures});
     };
     try {
