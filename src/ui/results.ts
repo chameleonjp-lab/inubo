@@ -48,7 +48,7 @@ export function renderResults(r: RunResult, courseName: string, saved: SaveOutco
 
   const status = h('p', { class: 'ranking-status', 'aria-live': 'polite' });
   const board = h('div', { class: 'board', 'data-testid': 'board', 'aria-live': 'polite' });
-  const detailURL = new URL('https://chameleonjp-lab.github.io/chameleonjp_lab/inubo-ranking.html');
+  const detailURL = new URL((globalThis.location?.origin === "https://chameleonjp.com" ? 'https://chameleonjp.com/chameleonjp_lab/inubo-ranking.html' : 'https://chameleonjp-lab.github.io/chameleonjp_lab/inubo-ranking.html'));
   detailURL.searchParams.set('lang', language());
   if (act.ranking) {
     let request = 0;
