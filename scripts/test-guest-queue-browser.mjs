@@ -210,4 +210,78 @@ try {
  await drain.close();
  console.log('Paused enrollment with '+(storageFull?'IndexedDB-only':'primary storage')+': only the old ID uses the batch route.');
  }
+ {
+const origin='https://inubo-old.test';
+const compile=code=>ts.transpileModule(code,{compilerOptions:{module:ts.ModuleKind.ESNext,target:ts.ScriptTarget.ES2022}}).outputText;
+const fixture=f=>readFile(new URL('../src/ranking/'+f,import.meta.url),'utf8');
+const cn=compile(await fixture('client.ts'));
+const pn=compile((await fixture('production.ts')).replace("from './client';","from '/client.mjs';")
+  .replace("from './guest-queue.mjs';","from '/guest-queue.mjs';")
+  .replace("import { FREE_RULES_VERSION } from '../game/rules';","const FREE_RULES_VERSION='rules-freestyle-3';")
+  .replace('import.meta.env.VITE_INUBO_SUPABASE_URL',JSON.stringify(origin))
+  .replace('import.meta.env.VITE_INUBO_SUPABASE_PUBLISHABLE_KEY','"sb_publishable_fixture"'));
+const gn=source;
+assert.ok(pn.includes('ENROLL_NEW_GUEST_BATCH = false')&&pn.includes('DRAIN_SAVED_GUEST_BATCH = false'));
+assert.ok(!pn.includes('.supabase.co'));
+const start=Date.parse('2026-12-11T14:59:58Z');
+let time=start, calls=[], forbidden=[];
+const c=await browser.newContext({serviceWorkers:'block'});
+await c.addInitScript(()=>{
+ const old=Storage.prototype.setItem;
+ Storage.prototype.setItem=function(k,v){
+  if(k.startsWith('inubo:v2:guestStart:')||k.includes('guestGate')||k.includes('guestStartGate')||k.includes('guest-gate'))throw new DOMException('fixture full','QuotaExceededError');
+  return old.call(this,k,v);
+ };
+});
+await c.route('**/*',async route=>{
+ const req=route.request(),u=new URL(req.url());
+ if(u.origin!==origin){forbidden.push(u.href);return route.abort();}
+ if(u.pathname==='/')return route.fulfill({contentType:'text/html',body:`<script>Date.now=()=>${time};</script><script type="module">import {createProductionTransport} from "/prod.mjs"; import {RankingClient} from "/client.mjs";const store={getItem:k=>localStorage.getItem(k),setItem:(k,v)=>localStorage.setItem(k,v),removeItem:k=>localStorage.removeItem(k),keys:()=>Object.keys(localStorage)};window.transport=createProductionTransport();window.client=new RankingClient(window.transport,store,true);</script>`});
+ if(u.pathname==='/client.mjs')return route.fulfill({contentType:'text/javascript',body:cn});
+ if(u.pathname==='/prod.mjs')return route.fulfill({contentType:'text/javascript',body:pn});
+ if(u.pathname==='/guest-queue.mjs')return route.fulfill({contentType:'text/javascript',body:gn});
+ if(u.pathname==='/rest/v1/rpc/start_inubo_guest_play_v1'){
+  calls.push(req.postDataJSON());
+  return calls.length===1?route.fulfill({status:503,headers:{'Retry-After':'600'},body:'isolated gateway'}):route.fulfill({json:'accepted'});
+ }
+ if(u.pathname.startsWith('/rest/'))forbidden.push(u.pathname);
+ return route.abort();
+});
+async function open(){const p=await c.newPage();await p.goto(origin);await p.waitForFunction(()=>window.client);return p;}
+const original=randomUUID();
+let p=await open();await p.evaluate(id=>{
+  Object.defineProperty(navigator,'onLine',{value:false,configurable:true});
+  client.beginGuestRun({runId:id,mode:'competition',rankingOptIn:false});
+},original);
+await p.waitForFunction(({id,start})=>new Promise(resolve=>{
+ const req=indexedDB.open('inubo:guest-legacy-rescue:v1');req.onupgradeneeded=()=>req.transaction.abort();req.onerror=()=>resolve(false);
+ req.onsuccess=()=>{const db=req.result;const q=db.transaction('receipts').objectStore('receipts').get(id);
+ q.onsuccess=()=>{db.close();resolve(q.result?.time===start);};q.onerror=()=>{db.close();resolve(false);};};
+}),{id:original,start},{timeout:5000});
+await p.close();
+assert.equal(calls.length,0);
+time=start+5000;p=await open();await p.evaluate(()=>client.flush());
+assert.deepEqual(calls,[{p_run_id:original}],'same UUID must survive offline close with both production flags off');
+await p.close();
+time=start+65000;p=await open();await p.evaluate(()=>client.flush());assert.equal(calls.length,1);await p.close();
+time=start+605000;p=await open();
+await p.evaluate(async({id,time})=>{
+ const localKey='inubo:v2:guestStart:'+id;
+ let alternate=JSON.stringify({request:'batch',time});
+ let batchCalls=0;
+ const store={getItem:k=>k===localKey?alternate:localStorage.getItem(k),
+  setItem:(k,v)=>localStorage.setItem(k,v),removeItem:k=>localStorage.removeItem(k),
+  keys:()=>alternate?[...Object.keys(localStorage),localKey]:Object.keys(localStorage)};
+ const {RankingClient}=await import('/client.mjs');
+ const draft=new RankingClient({...transport,queueGuestBatch:async()=>{batchCalls++;}},store,true);
+ await draft.flush();
+ if(batchCalls!==0)throw Error('do not hand off a conflicting batch copy');
+ alternate=null;
+ await draft.flush();
+}, {id:original,time:start});
+assert.deepEqual(calls,Array(2).fill({p_run_id:original}));
+await p.close();time=start+905000;p=await open();await p.evaluate(()=>client.flush());assert.equal(calls.length,2);assert.deepEqual(forbidden,[]);
+await c.close();
+console.log('chromium: exact original legacy UUID across full local-storage denial, close, 600s, ACK, reopen');
+ }
 }finally{await browser.close();}
