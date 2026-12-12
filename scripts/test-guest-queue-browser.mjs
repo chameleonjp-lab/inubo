@@ -271,10 +271,14 @@ await p.evaluate(async ({id,start})=>{
  const store={getItem:k=>rows.get(k)??null,setItem:(k,v)=>rows.set(k,v),
   removeItem:k=>rows.delete(k),keys:()=>[...rows.keys()]};
  const {RankingClient}=await import('/client.mjs');
- Object.defineProperty(window,'indexedDB',{configurable:true,get(){throw Error('fixture backup read denied');}});
  const restored=new RankingClient(transport,store,true);
- await restored.flush();
- if(!rows.has(key))throw Error('do not acknowledge the local copy while its longer backup deadline is unreadable');
+ for(const denial of ['accessor','open']){
+  Object.defineProperty(window,'indexedDB',denial==='accessor'
+   ? {configurable:true,get(){throw Error('fixture backup read denied');}}
+   : {configurable:true,value:{open(){throw Error('fixture backup open denied');}}});
+  await restored.flush();
+  if(!rows.has(key))throw Error('do not acknowledge the local copy while its longer backup deadline is unreadable: '+denial);
+ }
  Object.defineProperty(window,'indexedDB',{configurable:true,value:untouched});
  await restored.flush(); // Once readable, the exact 600-second gate still wins.
 }, {id:original,start});
