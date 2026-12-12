@@ -33,7 +33,9 @@ try{
           if(!window.allowSave&&k.startsWith('inubo:v2:guestStart:'))throw Error('fixture primary denied');
           return save.call(this,k,v);
         };
+        const native=window.indexedDB;
         if(denied)Object.defineProperty(window,'indexedDB',{get(){
+          if(window.allowReadBackup)return native;
           if(fault==='stalled')return {open(){window.waitingForIdb=true;return {};}};
           throw Error('fixture IndexedDB denied');
         }});
@@ -75,13 +77,17 @@ try{
         assert.deepEqual(kept,{request:'batch',time:ts+1});
         assert.deepEqual(batches,[],'a visible batch/legacy collision must not switch routes');
         assert.deepEqual(starts,[]);
-        // A held record must not starve another valid start in the same tab.
+        // A denied backup may hide a mode-wide deadline. Keep a new start
+        // durable while denied, then isolate the conflicting old record once readable.
         const next = id.slice(0, -1) + '3';
         await p.evaluate(async ({next, ts})=>{
           window.clock=ts+1000;
           ranking.beginGuestRun({runId:next,mode:'competition',rankingOptIn:false});
           await ranking.flush();
         },{next,ts});
+        assert.deepEqual(starts,[],'no legacy request while the backup deadline may be hidden');
+        assert.ok(await p.evaluate(id=>localStorage.getItem('inubo:v2:guestStart:'+id),next),'a valid unrelated start stays queued');
+        await p.evaluate(async()=>{window.allowReadBackup=true;await ranking.flush();});
         assert.deepEqual(starts,[next]);
         assert.deepEqual(batches,[]);
         assert.deepEqual(await p.evaluate(k=>JSON.parse(localStorage.getItem(k)),key),kept);
