@@ -98,30 +98,30 @@ export type BoardState =
   | { kind: 'error'; message: string };
 
 class GuestLegacyBackup {
-  private opening?: Promise<IDBDatabase | null>;
+  private opening?: Promise<IDBDatabase | null | undefined>;
   private creating = false;
 
-  private open(create: boolean): Promise<IDBDatabase | null> {
+  private open(create: boolean): Promise<IDBDatabase | null | undefined> {
     if (this.opening) return create && !this.creating
       ? this.opening.then(db => db ?? this.open(true)) : this.opening;
     this.creating = create;
-    this.opening = new Promise<IDBDatabase | null>(resolve => {
+    this.opening = new Promise<IDBDatabase | null | undefined>(resolve => {
       try {
         const req = globalThis.indexedDB.open('inubo:guest-legacy-rescue:v1');
-        let blocked = false;
+        let blocked = false, absent = false;
         req.onupgradeneeded = () => {
           if (create) req.result.createObjectStore('receipts', {keyPath:'id'});
-          else req.transaction?.abort();
+          else {absent=true;req.transaction?.abort();}
         };
-        req.onblocked = () => {blocked=true;resolve(null);};
-        req.onerror = () => resolve(null);
+        req.onblocked = () => {blocked=true;resolve(undefined);};
+        req.onerror = () => resolve(absent ? null : undefined);
         req.onsuccess = () => {
           const db=req.result;
-          if (blocked || !db.objectStoreNames.contains('receipts')) {db.close();resolve(null);return;}
+          if (blocked || !db.objectStoreNames.contains('receipts')) {db.close();resolve(undefined);return;}
           db.onversionchange=()=>{db.close();this.opening=undefined;};
           resolve(db);
         };
-      } catch {resolve(null);}
+      } catch {resolve(undefined);}
     }).then(db=>{if(!db)this.opening=undefined;return db;});
     return this.opening;
   }
@@ -150,7 +150,10 @@ class GuestLegacyBackup {
       };
     });
   }
-  list() {
+  async list() {
+    const db=await this.open(false);
+    if(db===null)return []; // A read-only open verified no backup database ever existed.
+    if(db===undefined)return undefined;
     return this.transaction<Array<{id:string;time?:number;gate?:GuestGate}>>('readonly',false,(store,reply)=>{
       const req=store.getAll();req.onsuccess=()=>reply(req.result);
     });
@@ -320,10 +323,18 @@ export class RankingClient {
     }
   }
 
-  private async restoreGuestLegacy() {
+  private async restoreGuestLegacy(): Promise<boolean> {
     if(this.legacyWrites.size)await Promise.all(this.legacyWrites.values());
+    try {
+      if(!globalThis.indexedDB)return this.legacyBackup===undefined;
+      if(!await this.readGuestLegacyBackup())return false;
+      return true;
+    } catch { return false; }
+  }
+
+  private async readGuestLegacyBackup(): Promise<boolean> {
     const rows=await this.backupGuestLegacy()?.list();
-    if(rows===undefined)return;
+    if(rows===undefined)return false;
     const restored=new Map<string,number>();
     for(const row of rows) {
       if(row.id==='admission'&&row.gate&&Number.isSafeInteger(row.gate.due)&&
@@ -340,6 +351,7 @@ export class RankingClient {
     }
     this.legacyFromDisk.clear();
     for(const [id,time] of restored)this.legacyFromDisk.set(id,time);
+    return true;
   }
 
   private async setGuestGate(gate: GuestGate) {
@@ -388,7 +400,9 @@ export class RankingClient {
     if (this.guestPumpActive) return {sent,failed};
     this.guestPumpActive = true;
     const pump = async () => {
-      if (this.backupGuestLegacy()) await this.restoreGuestLegacy();
+      // An unreadable backup can hide a longer server cooldown or a legacy
+      // owner for a batch receipt. Keep all records pending until it is readable.
+      if (!await this.restoreGuestLegacy()) return;
       const entries = [...this.readGuestQueue()].filter(([id,rec])=>{
         const captured = this.guestMemory.get(id);
         if (captured && (captured.request !== rec.request || (rec.time !== 0 && captured.time !== rec.time))) {

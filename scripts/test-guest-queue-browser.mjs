@@ -263,7 +263,23 @@ assert.equal(calls.length,0);
 time=start+5000;p=await open();await p.evaluate(()=>client.flush());
 assert.deepEqual(calls,[{p_run_id:original}],'same UUID must survive offline close with both production flags off');
 await p.close();
-time=start+65000;p=await open();await p.evaluate(()=>client.flush());assert.equal(calls.length,1);await p.close();
+time=start+65000;p=await open();
+await p.evaluate(async ({id,start})=>{
+ const untouched=window.indexedDB;
+ const key='inubo:v2:guestStart:'+id;
+ const rows=new Map([[key,JSON.stringify({request:'legacy',time:start})]]);
+ const store={getItem:k=>rows.get(k)??null,setItem:(k,v)=>rows.set(k,v),
+  removeItem:k=>rows.delete(k),keys:()=>[...rows.keys()]};
+ const {RankingClient}=await import('/client.mjs');
+ Object.defineProperty(window,'indexedDB',{configurable:true,get(){throw Error('fixture backup read denied');}});
+ const restored=new RankingClient(transport,store,true);
+ await restored.flush();
+ if(!rows.has(key))throw Error('do not acknowledge the local copy while its longer backup deadline is unreadable');
+ Object.defineProperty(window,'indexedDB',{configurable:true,value:untouched});
+ await restored.flush(); // Once readable, the exact 600-second gate still wins.
+}, {id:original,start});
+assert.equal(calls.length,1,'the unread backup must not shorten its known server deadline');
+await p.close();
 time=start+605000;p=await open();
 await p.evaluate(async({id,time})=>{
  const localKey='inubo:v2:guestStart:'+id;
