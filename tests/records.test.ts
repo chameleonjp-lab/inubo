@@ -187,6 +187,36 @@ describe('V15 2つの自己記録', () => {
     expect(a.result!.itemsTaken).toEqual(b.result!.itemsTaken);
   });
 
+  test('ゴーストは最後に記録した時刻だけ読め、範囲外に最終姿勢を延ばさない', () => {
+    const data = replay('last-frame');
+    const last = data.frames[data.frames.length - 1];
+    const endUs = (data.frames.length - 1) * data.stepMs * 1000;
+
+    expect(replayPoseAt(data, endUs - 1)?.x).toBeCloseTo(last[0] / 100, 4);
+    expect(replayPoseAt(data, endUs)?.x).toBe(last[0] / 100);
+    expect(replayPoseAt(data, endUs + 1)).toBeNull();
+    expect(replayPoseAt(data, -1)).toBeNull();
+
+    const single = { ...data, frames: [last] };
+    expect(replayPoseAt(single, 0)?.x).toBe(last[0] / 100);
+    expect(replayPoseAt(single, 1)).toBeNull();
+    expect(replayPoseAt({ ...data, frames: [] }, 0)).toBeNull();
+  });
+
+  test('自由姿勢の最後の標本でも、犬と人を別々に読み戻す', () => {
+    const data = replay('last-freestyle-frame');
+    const end = [
+      ...data.frames[1],
+      1700, 300, 100, 0, 0, 0, 1000,
+      2200, 600, -200, 0, 1000, 0, 0,
+    ];
+    const free: ReplayData = { ...data, stepMs: 20, motionVersion: 'freestyle-1', frames: [data.frames[0], end] };
+    const pose = replayPoseAt(free, 20_000);
+    expect(pose?.free?.dog).toEqual({ p: [1.7, 0.3, 0.1], q: [0, 0, 0, 1] });
+    expect(pose?.free?.rider).toEqual({ p: [2.2, 0.6, -0.2], q: [0, 1, 0, 0] });
+    expect(replayPoseAt(free, 20_001)).toBeNull();
+  });
+
   test('設定（音のオン・オフ、音量、揺れ、光の量）は別々に保存され、再読込後も残る。保存済みの 0 も有効', () => {
     const store = new MemoryStorage();
     expect(loadSettings(store)).toEqual(DEFAULT_SETTINGS);
