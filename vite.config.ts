@@ -11,6 +11,35 @@ function escapeAttribute(value: string): string {
   return value.replaceAll('&', '&amp;').replaceAll('"', '&quot;').replaceAll('<', '&lt;');
 }
 
+function replaceCanonical(html: string, url: string, tags: string[]): string {
+  // Scan actual tags, not examples in comments, raw text or quoted attributes.
+  const markup = /<!--[\s\S]*?-->|<(script|style|title|template|noscript)\b(?:[^"'<>]|"[^"]*"|'[^']*')*>[\s\S]*?<\/\1\s*>|<\/?[a-z][\w:-]*(?:[^"'<>]|"[^"]*"|'[^']*')*>/gi;
+  const attribute = /\s+([^\s"'=<>/]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'<>]+)))?/g;
+  const links: { tag: string; offset: number; attrs: RegExpExecArray[] }[] = [];
+  let inHead = false;
+  for (const match of html.matchAll(markup)) {
+    const tag = match[0];
+    if (/^<head(?=[\s>])/i.test(tag)) inHead = true;
+    if (/^<\/head\s*>/i.test(tag)) break;
+    if (!inHead || !/^<link(?=[\s/>])/i.test(tag)) continue;
+    const attrs = [...tag.matchAll(attribute)];
+    const rel = attrs.find(attr => attr[1].toLowerCase() === 'rel');
+    if ((rel?.[2] ?? rel?.[3] ?? rel?.[4] ?? '').toLowerCase().split(/\s+/).includes('canonical')) {
+      links.push({ tag, offset: match.index, attrs });
+    }
+  }
+  if (links.length !== 1) {
+    throw new Error(`Expected exactly one canonical link in <head>, found ${links.length}`);
+  }
+  const { tag, offset, attrs } = links[0];
+  const hrefs = attrs.filter(attr => attr[1].toLowerCase() === 'href');
+  if (hrefs.length !== 1) throw new Error('Expected one href on the canonical link');
+  const href = hrefs[0];
+  const whitespace = href[0].match(/^\s+/)?.[0] ?? ' ';
+  const updated = `${tag.slice(0, href.index)}${whitespace}href="${escapeAttribute(url)}"${tag.slice(href.index + href[0].length)}`;
+  return `${html.slice(0, offset)}${updated}\n${tags.join('\n')}${html.slice(offset + tag.length)}`;
+}
+
 function socialCard(publicUrl: string): Plugin {
   const url = new URL(publicUrl.endsWith('/') ? publicUrl : `${publicUrl}/`).href;
   const image = new URL('social-card.jpg', url).href;
@@ -38,7 +67,6 @@ function socialCard(publicUrl: string): Plugin {
     'twitter:image:alt': imageAlt,
   };
   const tags = [
-    `    <link rel="canonical" href="${escapeAttribute(url)}" />`,
     ...Object.entries(openGraph).map(([property, content]) =>
       `    <meta property="${property}" content="${escapeAttribute(content)}" />`),
     ...Object.entries(twitter).map(([name, content]) =>
@@ -49,7 +77,7 @@ function socialCard(publicUrl: string): Plugin {
     name: 'social-card',
     apply: 'build',
     transformIndexHtml(html) {
-      return html.replace('</title>', () => `</title>\n${tags.join('\n')}`);
+      return replaceCanonical(html, url, tags);
     },
   };
 }
