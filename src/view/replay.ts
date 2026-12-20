@@ -113,9 +113,11 @@ function nlerpQuat(a: number[], b: number[], t: number): Quat {
 export function replayPoseAt(rp: ReplayData, tUs: number): Pose | null {
   const f = tUs / 1000 / rp.stepMs;
   const i = Math.floor(f);
-  if (i < 0 || i >= rp.frames.length - 1) return null;
+  const last = rp.frames.length - 1;
+  // The last stored sample is valid, but beyond it there is no pose to hold.
+  if (i < 0 || i > last || (i === last && tUs !== last * rp.stepMs * 1000)) return null;
   const a = rp.frames[i];
-  const b = rp.frames[i + 1];
+  const b = rp.frames[Math.min(i + 1, last)];
   const t = f - i;
   const L = (k: number) => a[k] + (b[k] - a[k]) * t;
   let dh = b[3] - a[3];
